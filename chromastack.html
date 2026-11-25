@@ -149,6 +149,16 @@
       <input autocomplete="off" type="color" id="blackCol" value="#111111"></div>
     <div class="row"><label>Plaque width</label>
       <input autocomplete="off" type="number" id="widthMm" value="150" step="5" min="10" max="220"><span class="val">mm</span></div>
+    <div class="row"><label>Plaque height</label>
+      <input autocomplete="off" type="number" id="heightMm" value="150" step="5" min="10" max="220"><span class="val">mm</span></div>
+    <div class="row"><label>Fit</label>
+      <select autocomplete="off" id="fitMode">
+        <option value="width">Keep proportions, size by width</option>
+        <option value="height">Keep proportions, size by height</option>
+        <option value="crop">Crop to fill width x height</option>
+        <option value="pad">Fit inside, black margin</option>
+        <option value="stretch">Stretch to width x height</option>
+      </select></div>
     <div class="row"><label>Bed</label>
       <select autocomplete="off" id="bedType">
         <option>Textured PEI Plate</option>
@@ -234,7 +244,7 @@ const BLACK_TD = 0.60;
 
 let order = ["B","R","G"];              // bottom -> top
 let G = {layerH:0.08, firstLayer:0.2, base:3, inter:0, collision:"priority",
-         blackCol:"#111111", widthMm:150, nozzle:"0.4", dotMm:0.4, minFeat:0, denoiseMm:0, minIsland:1, islandMode:"grow", growBy:1,
+         blackCol:"#111111", widthMm:150, heightMm:150, fitMode:"width", nozzle:"0.4", dotMm:0.4, minFeat:0, denoiseMm:0, minIsland:1, islandMode:"grow", growBy:1,
          bedType:"Textured PEI Plate", holeOn:false, holeDia:4, holeX:50, holeY:6};
 
 // Layer count -> millimetres. The first layer is usually thicker than the rest,
@@ -433,13 +443,44 @@ function medianFilter(data, w, h, r){
 }
 
 
+// Plaque size and how the image maps onto it. Everything that needs a size asks
+// here: the dot grid, sampling, denoise, hole, labels, STL and 3MF.
+//   width / height  keep proportions; the other side follows the image
+//   crop            exactly W x H, image covers it, overflow trimmed (centred)
+//   pad             exactly W x H, whole image inside, the rest plain black base
+//   stretch         exactly W x H, image scaled to match (distorts)
+// Dots stay square, so the far side lands within half a dot of what was asked.
+function plaque(){
+  const ar = work ? work.h / work.w : 1;               // image height / width
+  let W = G.widthMm, H = G.heightMm;
+  if (G.fitMode === "width")  H = W * ar;
+  if (G.fitMode === "height") W = H / ar;
+  const long = Math.max(W, H);
+  const capped = long / G.dotMm > MAX_DOTS;
+  const cell = capped ? long / MAX_DOTS : G.dotMm;
+  const w = Math.max(2, Math.round(W / cell)), h = Math.max(2, Math.round(H / cell));
+  const cs = W / w;                                    // actual dot size, mm
+  // source rectangle (working-image px) drawn into destination (dots)
+  const sw = work ? work.w : 1, sh = work ? work.h : 1;
+  let src = [0, 0, sw, sh], dst = [0, 0, w, h];
+  if (G.fitMode === "crop"){
+    const k = Math.max(w / sw, h / sh), vw = w / k, vh = h / k;
+    src = [(sw - vw) / 2, (sh - vh) / 2, vw, vh];
+  } else if (G.fitMode === "pad"){
+    const k = Math.min(w / sw, h / sh), dw = sw * k, dh = sh * k;
+    dst = [(w - dw) / 2, (h - dh) / 2, dw, dh];
+  }
+  const srcPxMm = dst[2] * cs / src[2];                // mm per working-image px
+  return {W: cs * w, H: cs * h, w, h, cs, capped, src, dst, srcPxMm};
+}
+
 // Radius in working-source pixels. Rounds to 0 when the source is too coarse to
 // resolve the requested width, which is a genuine no-op rather than a silent one.
 function denoiseR(){
   if (!work || G.denoiseMm <= 0) return 0;
   // window is 2r+1 source pixels, so solve that for r rather than halving the
   // width — otherwise every setting lands one pixel wider than asked for
-  const px = G.widthMm / work.w;
+  const px = plaque().srcPxMm;
   return Math.max(0, Math.round((G.denoiseMm / px - 1) / 2));
 }
 
@@ -624,10 +665,7 @@ function render(){
   bandInfo = {bands, active, total};
 
   // Sampling grid comes from physical dot size, not an abstract "resolution".
-  let w = Math.round(G.widthMm / G.dotMm);
-  if (w > MAX_DOTS) w = MAX_DOTS;
-  w = Math.max(2, w);
-  const h = Math.max(2, Math.round(img.height / img.width * w));
+  const P = plaque(), {w, h} = P;
 
   const dnR = denoiseR();
   ensureFiltered(dnR);
@@ -638,8 +676,19 @@ function render(){
   const octx = off.getContext("2d", {willReadFrequently:true});
   octx.imageSmoothingEnabled = true;
   octx.imageSmoothingQuality = "high";
-  octx.drawImage(source, 0, 0, w, h);
+  octx.fillStyle = "#000"; octx.fillRect(0, 0, w, h);
+  octx.drawImage(source, ...P.src, ...P.dst);
   const px4 = octx.getImageData(0, 0, w, h).data;
+
+  // "Fit inside": dots outside the image are margin, plain base, never a channel
+  let margin = null;
+  if (G.fitMode === "pad"){
+    const [dx, dy, dw, dh] = P.dst;
+    margin = new Uint8Array(w * h);
+    for (let j = 0; j < h; j++)
+      for (let i = 0; i < w; i++)
+        if (i + 0.5 < dx || i + 0.5 > dx + dw || j + 0.5 < dy || j + 0.5 > dy + dh) margin[j*w + i] = 1;
+  }
 
   // Source panel shows the image AS FILTERED but not as sampled — the denoise is
   // something you need to see, the dot grid is a print constraint rather than
@@ -656,7 +705,7 @@ function render(){
   const heights = new Int32Array(w * h);
   const black = hex2rgb(G.blackCol);
   const denom = Math.max(1, total);
-  const dotMm = G.widthMm / w;
+  const dotMm = P.cs;
 
   // Hole mask. Punched purely as material removal, after the colour logic has
   // run, so it never competes with a channel for a sample.
@@ -677,7 +726,7 @@ function render(){
   const BG = active.length;
   let lab = new Int32Array(w * h);
   for (let i = 0, px = 0; i < px4.length; i += 4, px++){
-    const p = pick(px4[i], px4[i+1], px4[i+2], active);
+    const p = margin && margin[px] ? null : pick(px4[i], px4[i+1], px4[i+2], active);
     lab[px] = p ? active.indexOf(p.k) : BG;
   }
 
@@ -751,33 +800,33 @@ function render(){
   cH.getContext("2d").putImageData(hgt, 0, 0);
   cM.getContext("2d").putImageData(sim, 0, 0);
 
-  grid = {w, h, heights};
+  grid = {w, h, heights, cs: P.cs};
 
   const cs = dotMm, tris = triCount(w, h, heights);
   const mb = (84 + tris * 50) / 1048576;
   const flags = [];
-  if (Math.round(G.widthMm / G.dotMm) > MAX_DOTS) flags.push(`capped at ${MAX_DOTS} dots across`);
-  if (G.widthMm > BED || cs * h > BED) flags.push(`larger than the ${BED} mm bed`);
+  if (P.capped) flags.push(`capped at ${MAX_DOTS} dots on the long side`);
+  if (P.W > BED || P.H > BED) flags.push(`larger than the ${BED} mm bed`);
   if (mb > 20) flags.push("large file — slicers may struggle");
   $("sizenote").textContent =
-    `${w}x${h} dots · ${cs.toFixed(2)} mm each · plaque ${G.widthMm.toFixed(0)}x${(cs*h).toFixed(0)} mm`
+    `${w}x${h} dots · ${cs.toFixed(2)} mm each · plaque ${P.W.toFixed(1)}x${P.H.toFixed(1)} mm`
     + ` · ${tris.toLocaleString()} triangles · ${mb.toFixed(1)} MB`
     + `\nprint ${zOf(total).toFixed(2)} mm tall · worst step between neighbours `
     + `${worst} layers (${(worst*G.layerH).toFixed(2)} mm) over ${cs.toFixed(2)} mm`
     + (featR >= 1 ? ` · islands under ${((2*featR+1)*cs).toFixed(2)} mm wide removed,`
                     + ` ${(changed / (w*h) * 100).toFixed(1)}% of samples altered` : "")
     + (holeCells ? `\nhole ${G.holeDia.toFixed(1)} mm at `
-                   + `${(G.holeX/100*G.widthMm).toFixed(1)}, ${(G.holeY/100*cs*h).toFixed(1)} mm`
+                   + `${(G.holeX/100*P.W).toFixed(1)}, ${(G.holeY/100*P.H).toFixed(1)} mm`
                    + ` — ${holeCells.toLocaleString()} dots removed` : "")
     + (flags.length ? "  ⚠ " + flags.join("; ") : "");
 
-  const dnPx = 2*dnR + 1, dnMm = work ? dnPx * (G.widthMm / work.w) : 0;
+  const dnPx = 2*dnR + 1, dnMm = work ? dnPx * P.srcPxMm : 0;
   $("mednote").textContent = G.denoiseMm <= 0
     ? "Denoise = median filter on the source, before the dots are sampled and "
       + "before any channel decides a pixel. Off."
     : dnR < 1
       ? `No effect: ${G.denoiseMm.toFixed(2)} mm is finer than one source pixel `
-        + `(${(G.widthMm / work.w).toFixed(3)} mm at this plaque size). Raise it, `
+        + `(${P.srcPxMm.toFixed(3)} mm at this plaque size). Raise it, `
         + "or use a higher-resolution image."
       : `Median ${dnPx}x${dnPx} source pixels = ${dnMm.toFixed(2)} mm across, `
         + `${(dnMm / dotMm).toFixed(1)} dots wide. Removes isolated specks without `
@@ -831,15 +880,11 @@ function swapPlan(){
   L.push("Purge at each pause until the new colour runs clean.");
 
   L.push("");
-  L.push("----- Flash Studio -----");
+  L.push("----- Flash Studio (already set in the 3MF) -----");
   const fs_ = [
     ["Layer height",          `${G.layerH} mm`,      "must match the numbers above"],
     ["First layer height",    `${G.firstLayer} mm`,  "must match the numbers above"],
-    ["Wall generator",        "Arachne",   "classic can't narrow a bead to fit a small island"],
-    ["Wall loops",            "1",         "two perimeters need ~0.84 mm of width to fit"],
-    ["Detect thin walls",     "ON",        "off = anything under one bead prints as nothing"],
-    ["Filter out gap fill",   "0",         "default 0.5 mm discards most of this model's detail"],
-    ["Sparse infill density", "100%",      "top surfaces sag over sparse infill"],
+    ...slicerSettings().map(([k, v, , why]) => [k, v, why]),
   ];
   const kw = Math.max(...fs_.map(r => r[0].length));
   const vw = Math.max(...fs_.map(r => r[1].length));
@@ -848,14 +893,16 @@ function swapPlan(){
 
   L.push("");
   L.push("----- settings used -----");
-  const cellMm = G.widthMm / grid.w;
-  L.push(`plaque ${G.widthMm.toFixed(1)} x ${(cellMm*grid.h).toFixed(1)} mm, `
+  const cellMm = grid.cs;
+  const FIT = {width: "proportions kept, sized by width", height: "proportions kept, sized by height",
+               crop: "cropped to fill", pad: "fitted inside, black margin", stretch: "stretched"};
+  L.push(`plaque ${(cellMm*grid.w).toFixed(1)} x ${(cellMm*grid.h).toFixed(1)} mm (${FIT[G.fitMode]}), `
        + `${grid.w}x${grid.h} dots at ${cellMm.toFixed(2)} mm`);
   L.push(`base ${G.base} layers${G.inter ? `, interlayer ${G.inter} layers` : ""}`
        + `, collision ${G.collision === "brightest" ? "brightest wins" : "priority"}`
        + `, bed ${G.bedType}`);
   if (G.holeOn && G.holeDia > 0)
-    L.push(`hole ${G.holeDia.toFixed(1)} mm at ${(G.holeX/100*G.widthMm).toFixed(1)}, `
+    L.push(`hole ${G.holeDia.toFixed(1)} mm at ${(G.holeX/100*cellMm*grid.w).toFixed(1)}, `
          + `${(G.holeY/100*cellMm*grid.h).toFixed(1)} mm from the top-left`);
   active.forEach(k => {
     const c = byKey(k), b = bands[k];
@@ -1030,7 +1077,7 @@ function buildSTL(){
   dv.setUint32(80, n, true);
   let o = 84;
 
-  const cs = G.widthMm / w;
+  const cs = grid.cs;
   const P = p => [p[0] * cs, p[1] * cs, zOf(p[2])];
   walkMesh(w, h, heights, flipRows(h, (la, lb, lc) => {
     const a = P(la), b = P(lb), c = P(lc);
@@ -1141,6 +1188,43 @@ const PROCESS = {
   enable_support:                "0",
 };
 
+// The settings chromastack hands Flash Studio, as ONE table: the swap plan
+// prints it and projectSettings() writes it, so the panel and the 3MF can't
+// disagree. (They used to be separate. The panel said 1 wall loop while the
+// file carried the template's 2.) No "detect thin walls": Orca only applies it
+// to classic walls, and with Arachne it does nothing.
+//
+// Wall speed: Arachne widens a bead to ~2 line widths on a staircase edge
+// (0.83 mm seen on 0.42 lines). Past mvs / (width * height) the slicer slows
+// each such segment to its own speed. A G-code simplifier can't merge segments
+// at different speeds, and the AD5M's stock firmware faults ("Move queue
+// overflow", E0017) on long runs of tiny segments. So walls run below the
+// widest bead's flow limit. Wipes retrace walls in the same tiny steps.
+function slicerSettings(){
+  const nz = NOZZLES[G.nozzle] || NOZZLES["0.4"];
+  const lw = +nz.machine.outer_wall_line_width;
+  const mvs = +nz.filament.filament_max_volumetric_speed[0];
+  const wallV = Math.max(10, Math.min(200, Math.floor(mvs / (2 * lw * G.layerH) / 10) * 10));
+  // [label, shown, {config key: value}, why]
+  return [
+    ["Wall generator",        "Arachne", {wall_generator: "arachne"},
+       "classic can't narrow a bead to fit a small island"],
+    ["Wall loops",            "1",       {wall_loops: "1"},
+       `two perimeters need ~${(2 * lw).toFixed(2)} mm of width to fit`],
+    ["Filter out gap fill",   "0",       {filter_out_gap_fill: "0"},
+       "default 0.5 mm discards most of this model's detail"],
+    ["Sparse infill density", "100%",    {sparse_infill_density: "100%"},
+       "top surfaces sag over sparse infill"],
+    ["Outer/inner wall, gap fill speed", `${wallV} mm/s`,
+       {outer_wall_speed: [String(wallV)], inner_wall_speed: [String(wallV)], gap_infill_speed: [String(wallV)]},
+       `under the ${mvs} mm3/s flow limit for the widest bead`],
+    ["Wipe while retracting", "off",     {wipe: ["0"]},
+       "wipes retrace walls in tiny steps"],
+    ["Travel speed",          "600 mm/s", {travel_speed: ["600"]},
+       "the AD5M's maximum"],
+  ];
+}
+
 function projectSettings(){
   const pal = palette(), n = pal.length;
   const nz = NOZZLES[G.nozzle] || {machine:{}, filament:{}};
@@ -1161,6 +1245,8 @@ function projectSettings(){
   cfg.print_settings_id = "chromastack";
   cfg.curr_bed_type = G.bedType;
   Object.assign(cfg, nz.machine);                // machine + line widths for this nozzle
+  for (const [, , keys] of slicerSettings())     // what the swap plan tells the user
+    Object.assign(cfg, keys);
   // The app owns the two heights, but a height outside the nozzle's window makes
   // the project refuse to slice, so clamp here too: the UI clamps as you go, and
   // this guarantees it regardless of how the value got there.
@@ -1373,7 +1459,7 @@ async function build3MF(){
 
   // Centre on the bed: the AD5M plate is centre-origin (-110..110), unlike the
   // corner-origin Bambu bed the template's settings came from.
-  const cs = G.widthMm / w, ox = w * cs / 2, oy = h * cs / 2;
+  const cs = grid.cs, ox = w * cs / 2, oy = h * cs / 2;
   function* objectModel(){
     yield TE.encode(XMLD + `<model unit="millimeter" xml:lang="en-US" ${NS}>\n`
       + ' <metadata name="BambuStudio:3mfVersion">1</metadata>\n <resources>\n'
@@ -1588,9 +1674,9 @@ function drawStack(){
 // its own G field, and every gap in that (a restored select, a missed event)
 // showed up as "Remove is selected but it is growing".
 
-const NUM  = ["layerH","firstLayer","base","inter","widthMm","dotMm","minFeat",
+const NUM  = ["layerH","firstLayer","base","inter","widthMm","heightMm","dotMm","minFeat",
               "denoiseMm","minIsland","growBy","holeDia","holeX","holeY"];
-const STR  = ["blackCol","nozzle","bedType","islandMode","collision"];
+const STR  = ["blackCol","nozzle","bedType","islandMode","collision","fitMode"];
 const BOOL = ["holeOn"];
 const FMT  = {dotMm: v => v.toFixed(2), minFeat: v => v.toFixed(2),
               denoiseMm: v => v.toFixed(2), growBy: v => v.toFixed(1),
@@ -1655,6 +1741,17 @@ function readControls(){
   }
 
   clampToNozzle();
+
+  // In the keep-proportions modes one side follows the image: grey it out and
+  // show what it works out to. Done here, before the signature, so writing the
+  // derived value back can't trigger a second render.
+  const derived = {width: "heightMm", height: "widthMm"}[G.fitMode];
+  $("widthMm").disabled  = derived === "widthMm";
+  $("heightMm").disabled = derived === "heightMm";
+  if (derived && work){
+    const P = plaque(), v = Math.round((derived === "widthMm" ? P.W : P.H) * 10) / 10;
+    G[derived] = v; $(derived).value = v;
+  }
 
   for (const k of NUM){
     const out = $(k + "V");
