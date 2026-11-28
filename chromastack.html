@@ -232,17 +232,37 @@
 // before what's underneath stops showing through. A property of the SPOOL, not
 // of the image — measure it once with a step wedge. Defaults are plausible PLA
 // guesses and nothing more.
+// What a channel reads from the image. The plain planes are the obvious ones;
+// the overlaps take the MIN of two planes, so they are bright only where both
+// stains are — in a merged red/green micrograph that is exactly what shows up
+// yellow. Stacked above the two planes it is made of, under "priority" an
+// overlap channel claims the overlapping pixels and leaves the rest to them.
+const SOURCES = {
+  R:  {name:"Red plane",            f:(r,g,b) => r},
+  G:  {name:"Green plane",          f:(r,g,b) => g},
+  B:  {name:"Blue plane",           f:(r,g,b) => b},
+  RG: {name:"Red ∧ Green (yellow)", f:(r,g,b) => Math.min(r, g)},
+  GB: {name:"Green ∧ Blue (cyan)",  f:(r,g,b) => Math.min(g, b)},
+  RB: {name:"Red ∧ Blue (magenta)", f:(r,g,b) => Math.min(r, b)},
+  RGB:{name:"All three (white)",    f:(r,g,b) => Math.min(r, g, b)},
+  L:  {name:"Luminance",            f:(r,g,b) => Math.round(0.299*r + 0.587*g + 0.114*b)},
+};
+const chanVal = (c, r, g, b) => (SOURCES[c.src] || SOURCES.R).f(r, g, b);
+
+// Yellow PLA is far more see-through than the others; 3 mm is a guess, and
+// this is the one most worth measuring.
 const CH = [
-  {key:"R", idx:0, name:"Red",   on:true, thr:40, min:0, max:6, td:1.40, grad:true, col:"#c0392b"},
-  {key:"G", idx:1, name:"Green", on:true, thr:40, min:0, max:6, td:1.10, grad:true, col:"#27ae60"},
-  {key:"B", idx:2, name:"Blue",  on:true, thr:40, min:0, max:6, td:1.20, grad:true, col:"#2e4fa8"},
+  {key:"R", src:"R",  name:"Red",    on:true,  thr:40, min:0, max:6, td:1.40, grad:true, col:"#c0392b"},
+  {key:"G", src:"G",  name:"Green",  on:true,  thr:40, min:0, max:6, td:1.10, grad:true, col:"#27ae60"},
+  {key:"B", src:"B",  name:"Blue",   on:true,  thr:40, min:0, max:6, td:1.20, grad:true, col:"#2e4fa8"},
+  {key:"Y", src:"RG", name:"Yellow", on:false, thr:40, min:0, max:6, td:3.00, grad:true, col:"#f1c40f"},
 ];
 const byKey = k => CH.find(c => c.key === k);
 
 // Black hides much faster than the colours; only used to shade interlayers.
 const BLACK_TD = 0.60;
 
-let order = ["B","R","G"];              // bottom -> top
+let order = ["B","R","G","Y"];          // bottom -> top
 let G = {layerH:0.08, firstLayer:0.2, base:3, inter:0, collision:"priority",
          blackCol:"#111111", widthMm:150, heightMm:150, fitMode:"width", nozzle:"0.4", dotMm:0.4, minFeat:0, denoiseMm:0, minIsland:1, islandMode:"grow", growBy:1,
          bedType:"Textured PEI Plate", holeOn:false, holeDia:4, holeX:50, holeY:6};
@@ -295,16 +315,15 @@ function computeBands(){
 /* Winning channel for one pixel, or null for background. */
 function pick(r, g, b, active){
   let hit = null, bestT = -1;
-  const vals = [r,g,b];
   if (G.collision === "priority"){
     for (let i = active.length - 1; i >= 0; i--){        // topmost first
-      const c = byKey(active[i]), v = vals[c.idx];
+      const c = byKey(active[i]), v = chanVal(c, r, g, b);
       if (v >= c.thr) return {k:c.key, t:(v - c.thr) / Math.max(1, 255 - c.thr)};
     }
     return null;
   }
   for (const k of active){
-    const c = byKey(k), v = vals[c.idx];
+    const c = byKey(k), v = chanVal(c, r, g, b);
     if (v < c.thr) continue;
     const t = (v - c.thr) / Math.max(1, 255 - c.thr);
     if (t > bestT){ bestT = t; hit = k; }
@@ -748,7 +767,7 @@ function render(){
     let z = G.base;
     if (L !== BG){
       const k = active[L], c = byKey(k);
-      const v = [px4[i], px4[i+1], px4[i+2]][c.idx];
+      const v = chanVal(c, px4[i], px4[i+1], px4[i+2]);
       const t = Math.max(0, Math.min(1, (v - c.thr) / Math.max(1, 255 - c.thr)));
       const n = c.grad
         ? Math.max(c.min, Math.min(c.max, Math.round(c.min + t * (c.max - c.min))))
@@ -1587,6 +1606,9 @@ function buildChannelUI(){
         <label class="adv" style="flex:0 0 auto;color:var(--dim)">
           <input autocomplete="off" type="checkbox" ${c.grad?"checked":""} data-a="grad"> gradient</label>
       </div>
+      <div class="row"><label>Source</label>
+        <select autocomplete="off" data-a="src">${Object.entries(SOURCES).map(([k, s]) =>
+          `<option value="${k}" ${k === c.src ? "selected" : ""}>${s.name}</option>`).join("")}</select></div>
       <div class="row"><label>Threshold</label>
         <input autocomplete="off" type="range" min="0" max="254" value="${c.thr}" data-a="thr">
         <span class="val" data-v="thr">${c.thr}</span></div>
@@ -1603,7 +1625,11 @@ function buildChannelUI(){
     // No per-control state here: render() reads every control back through
     // readControls(), so the row only has to say "something changed".
     d.querySelectorAll("[data-a]").forEach(el => {
-      const poke = () => { if (el.dataset.a === "col") drawStack(); render(); };
+      // The stack list shows colour and on/off, so it is redrawn from fresh values.
+      const poke = () => {
+        if (el.dataset.a === "col" || el.dataset.a === "on"){ readControls(); drawStack(); }
+        render();
+      };
       el.addEventListener("input", poke);
       el.addEventListener("change", poke);
     });
@@ -1630,6 +1656,10 @@ function updateChannelNotes(){
       msg += `needs ${full} layers to reach full colour.`;
     else
       msg += `just reaches full colour.`;
+    // min(a, b) can never sit further above a threshold than a or b do, so in
+    // "brightest" an overlap channel only wins on a stricter threshold elsewhere.
+    if (c.src.length > 1 && c.src !== "L" && G.collision === "brightest")
+      msg += ` Overlap source under "brightest": it rarely wins — use priority and stack it above its parts.`;
     c.noteEl.textContent = msg;
   }
 }
@@ -1726,7 +1756,7 @@ function readControls(){
     for (const el of c.rowEl.querySelectorAll("[data-a]")){
       const a = el.dataset.a, v = el.value;
       c[a] = el.type === "checkbox" ? el.checked
-           : el.type === "color"    ? v
+           : el.type === "color" || el.tagName === "SELECT" ? v
            : (v !== "" && isFinite(+v)) ? +v : c[a];
     }
     // min stays at or below max; whichever one the user moved wins
@@ -1761,7 +1791,7 @@ function readControls(){
   document.body.classList.toggle("adv-on", $("adv").checked);
 
   return JSON.stringify([G, order,
-    CH.map(c => [c.on, c.thr, c.min, c.max, c.td, c.grad, c.col])]);
+    CH.map(c => [c.on, c.src, c.thr, c.min, c.max, c.td, c.grad, c.col])]);
 }
 
 // Every control just says "something changed". Duplicate events are free: render

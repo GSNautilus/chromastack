@@ -28,7 +28,11 @@ bottom channel, so it is not done.
 2. Load an image. It was built for three-channel immunofluorescence micrographs;
    any RGB image works.
 3. Set each channel's threshold and colour, the print width, layer height and
-   nozzle.
+   nozzle. Each channel reads one source: a plane (red, green, blue), an
+   overlap of two planes (red ∧ green = where both stains are, the yellow of a
+   merged image; also cyan, magenta, all three), or luminance. A fourth
+   channel, Yellow on red ∧ green, is off by default; stack it above red and
+   green so it takes the overlap.
 4. Export.
 
 ![The tool with a micrograph loaded: source, height map and simulated print](media/tool.png)
